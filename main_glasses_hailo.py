@@ -86,6 +86,18 @@ class VoiceManager:
                 return
         self.queue.put((text, lang))
 
+    def stop(self):
+        """Stops current playback and clears queue"""
+        try:
+            with self.queue.mutex:
+                self.queue.queue.clear()
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+            self.is_speaking = False
+            print("🛑 Audio Stopped by User")
+        except Exception as e:
+            print(f"Error stopping audio: {e}")
+
     def _worker(self):
         while True:
             data, lang = self.queue.get()
@@ -165,20 +177,15 @@ class CurrencyMatcher:
 
 class ColorDetector:
     def __init__(self):
-        # HAILO MODE: Try to load HEF
+        # PC MODE: Load .pt directly
         self.model = None
-        self.model_path = "color_model.hef" # <--- CHANGED FOR HAILO
+        self.model_path = "color_model.pt" 
         
         if os.path.exists(self.model_path):
-            print(f"🎨 Custom Hailo Color Model Found!")
+            print(f"🎨 Custom PyTorch Color Model Found!")
             try:
                 self.model = YOLO(self.model_path)
             except: pass
-        elif os.path.exists("color_model.pt"):
-             print(f"🎨 Custom PyTorch Color Model Found (CPU Mode)!")
-             try:
-                self.model = YOLO("color_model.pt")
-             except: pass
         
         self.colors = [
             ("Kırmızı", [0, 100, 100], [10, 255, 255]),
@@ -226,33 +233,22 @@ class SmartGlassesAssistant:
         self.voice = VoiceManager()
         self.reader = easyocr.Reader(['tr', 'en'], gpu=False) 
 
-        print("2️⃣  Loading YOLO (Hailo-8L)...")
         # -----------------------------------------------------------
-        # HERE IS THE MAGIC SWITCH FOR RASPBERRY PI AI KIT
+        # PC / WINDOWS MODE (Standard PyTorch)
         # -----------------------------------------------------------
-        try:
-            # On RPi with Ultralytics + Hailo, we use the .hef file
-            self.model = YOLO('yolov8n.hef') 
-            print("   ✅ Loaded yolov8n.hef (Optimized)")
-        except Exception as e:
-            print(f"   ❌ Error loading YOLO HEF: {e}")
-            print("   ⚠️  Using standard YOLO CPU fallback (Slow!)")
-            self.model = YOLO('yolov8n.pt')
+        print("2️⃣  Loading YOLO (Standard CPU/GPU)...")
+        self.model = YOLO('yolov8n.pt') 
+        print("   ✅ Loaded yolov8n.pt")
 
-        print("3️⃣  Loading Currency (Hailo)...")
+        print("3️⃣  Loading Currency (Standard PyTorch)...")
         self.currency_model = None
-        if os.path.exists("currency_model.hef"):
-            try:
-                self.currency_model = YOLO("currency_model.hef")
-                print("   ✅ Loaded currency_model.hef")
-            except: pass
-        elif os.path.exists("currency_model.pt"):
+        if os.path.exists("currency_model.pt"):
             try:
                 self.currency_model = YOLO("currency_model.pt")
-                print("   ✅ Loaded currency_model.pt (CPU Mode)")
+                print("   ✅ Loaded currency_model.pt")
             except: pass
         else:
-             print("   INFO: currency_model.hef/pt not found. (Using SIFT)")
+             print("   INFO: currency_model.pt not found. (Using SIFT)")
 
         # DeepFace (CPU)
         try: from deepface import DeepFace
@@ -352,6 +348,8 @@ class SmartGlassesAssistant:
 
     def run(self):
         # HAILO OPTIMIZATION: 640x640 is usually preferred for YOLOv8
+        # Changing to 1 to try and capture Laptop Camera instead of iVCam
+        # Changing back to 0 as requested for Laptop Camera
         self.cap = cv2.VideoCapture(0)
         self.cap.set(3, 640); self.cap.set(4, 480)
         
@@ -413,7 +411,11 @@ class SmartGlassesAssistant:
             if key in [ord('q'), ord('Q')]: break
             elif key == ord(' '): 
                 if hasattr(self, 'last_results'): self.voice.speak(self.describe_scene(frame, self.last_results, current_faces))
-            elif key in [ord('r'), ord('R')]: self.read_text(frame)
+            elif key in [ord('r'), ord('R')]: 
+                if self.voice.is_speaking:
+                    self.voice.stop()
+                else:
+                    self.read_text(frame)
             elif key in [ord('c'), ord('C')]: self.identify_currency(frame)
             elif key in [ord('x'), ord('X')]: self.identify_color(frame)
             elif key in [ord('f'), ord('F')]: 
