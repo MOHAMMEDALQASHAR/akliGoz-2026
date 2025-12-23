@@ -160,6 +160,34 @@ document.addEventListener('DOMContentLoaded', function () {
         captureBtn.addEventListener('click', capturePhoto);
     }
 
+    // Upload Photo Logic
+    const uploadBtn = document.getElementById('uploadBtn');
+    const uploadBtnMain = document.getElementById('uploadBtnMain');
+    const fileInput = document.getElementById('fileInput');
+
+    if (fileInput) {
+        if (uploadBtn) uploadBtn.addEventListener('click', () => fileInput.click());
+        if (uploadBtnMain) uploadBtnMain.addEventListener('click', () => fileInput.click());
+
+        fileInput.addEventListener('change', function (e) {
+            if (this.files && this.files[0]) {
+                const reader = new FileReader();
+                reader.onload = function (e) {
+                    capturedImageData = e.target.result;
+
+                    const preview = document.getElementById('capturedImagePreview');
+                    const previewImg = document.getElementById('previewImg');
+
+                    previewImg.src = capturedImageData;
+                    preview.style.display = 'block';
+
+                    showToast('Fotoğraf yüklendi', 'success');
+                };
+                reader.readAsDataURL(this.files[0]);
+            }
+        });
+    }
+
     if (recognizeBtn) {
         recognizeBtn.addEventListener('click', toggleRecognition);
     }
@@ -297,7 +325,7 @@ async function saveFace(e) {
     }
 
     if (!capturedImageData) {
-        showToast('Lütfen önce fotoğraf çekin', 'error');
+        showToast('Lütfen fotoğraf çekin veya yükleyin', 'error');
         return;
     }
 

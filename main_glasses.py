@@ -8,10 +8,11 @@ import time
 import queue
 import re
 import pygame
-import sqlite3
+import firebase_db
 from ultralytics import YOLO
 from gtts import gTTS
-# from deepface import DeepFace  # Keeping disabled for RPi speed, unless needed
+from deepface import DeepFace  # Keeping disabled for RPi speed, unless needed
+from PIL import Image, ImageDraw, ImageFont
 
 # --- Configuration ---
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -23,14 +24,16 @@ TRANSLATION_DICT = {
     "chair": "sandalye", "bottle": "şişe", "cup": "bardak",
     "table": "masa", "pen": "kalem", "tv": "televizyon",
     "remote": "kumanda", "spoon": "kaşık", "fork": "çatal",
-    "knife": "bıçak"
+    "knife": "bıçak",
+    "apple": "Elma", "banana": "Muz", "orange": "Portakal", 
+    "broccoli": "Brokoli", "carrot": "Havuç"
 }
 
 # Static Audio Cache
 AUDIO_CACHE = {
     "scanning": "cache_scanning.mp3",
     "currency_scan": "cache_currency_scan.mp3",
-    "color_scan": "cache_color_scan.mp3",
+    "fruit_scan": "cache_fruit_scan.mp3",
     "no_text": "cache_no_text.mp3",
     "no_money": "cache_no_money.mp3",
     "error": "cache_error.mp3",
@@ -66,7 +69,7 @@ class VoiceManager:
         messages = {
             "scanning": "Okuyorum...",
             "currency_scan": "Parayı kontrol ediyorum...",
-            "color_scan": "Rengi kontrol ediyorum...",
+            "fruit_scan": "Meyve ve sebze aranıyor...",
             "no_text": "Yazı göremedim.",
             "no_money": "Para tanıyamadım.",
             "error": "Bir hata oluştu.",
@@ -157,159 +160,9 @@ class VoiceManager:
                     self.is_speaking = False
             self.queue.task_done()
 
-class CurrencyMatcher:
-    def __init__(self):
-        self.sift = cv2.SIFT_create()
-        self.templates = []
-        self._load_templates()
-        
-        # FLANN Matcher Settings
-        FLANN_INDEX_KDTREE = 1
-        index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
-        search_params = dict(checks=50)
-        self.matcher = cv2.FlannBasedMatcher(index_params, search_params)
 
-    def _load_templates(self):
-        template_dir = "currency_templates"
-        if not os.path.exists(template_dir):
-            print("⚠️ Warning: 'currency_templates' folder not found.")
-            return
 
-        print("💰 Loading Currency Templates...")
-        for f in os.listdir(template_dir):
-            if f.endswith(".jpg"):
-                try:
-                    path = os.path.join(template_dir, f)
-                    img = cv2.imread(path, 0) # Read as gray
-                    if img is None: continue
-                    
-                    # Compute descriptors once at startup
-                    kp, des = self.sift.detectAndCompute(img, None)
-                    if des is not None:
-                        val = os.path.splitext(f)[0] # e.g. "200"
-                        self.templates.append((val, kp, des))
-                        print(f"   ✅ Loaded: {val} TL")
-                except Exception as e:
-                    print(f"   ❌ Error loading {f}: {e}")
 
-    def match(self, target_gray_img):
-        """
-        Returns the value string (e.g. "200") if a match is found, else None.
-        """
-        # Find features in the target image
-        kp_target, des_target = self.sift.detectAndCompute(target_gray_img, None)
-        
-        if des_target is None or len(des_target) < 10:
-            return None
-            
-        best_match_val = None
-        max_good_matches = 0
-        
-        for val, kp_temp, des_temp in self.templates:
-            try:
-                matches = self.matcher.knnMatch(des_temp, des_target, k=2)
-                
-                # Lowe's Ratio Test
-                good = []
-                for m, n in matches:
-                    if m.distance < 0.7 * n.distance:
-                        good.append(m)
-                
-                if len(good) > 10: # Minimum matches threshold
-                    # Geometric Verification (Homography) - The Gold Standard
-                    src_pts = np.float32([kp_temp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                    dst_pts = np.float32([kp_target[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-                    
-                    M, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
-                    
-                    if M is not None:
-                        matchesMask = mask.ravel().tolist()
-                        inliers = sum(matchesMask)
-                        
-                        # We need a significant number of INLIERS (points that fit the plane)
-                        # Threshold can be tuned. 10-15 is usually very safe for distinct objects.
-                        if inliers > 12: 
-                            if inliers > max_good_matches:
-                                max_good_matches = inliers
-                                best_match_val = val
-            except:
-                continue
-                
-        return best_match_val
-
-class ColorDetector:
-    def __init__(self):
-        # 1. Try to load Custom YOLO Model (Hybrid Mode)
-        self.model = None
-        self.model_path = "runs/classify/color_model_custom/weights/best.pt"
-        
-        if os.path.exists(self.model_path):
-            print(f"🎨 CUSTOM AI COLOR MODEL FOUND! Loading: {self.model_path}")
-            try:
-                self.model = YOLO(self.model_path)
-            except Exception as e:
-                print(f"⚠️ Error loading custom model: {e}")
-        else:
-            print("🎨 No custom AI color model found. Using basic HSV logic.")
-            print("   (Run 'capture_colors.py' then 'train_colors.py' to enable AI mode)")
-
-        # 2. Fallback: Standard HSV Colors
-        # Format: Name -> (Lower HSV, Upper HSV)
-        self.colors = [
-            ("Kırmızı", [0, 100, 100], [10, 255, 255]),
-            ("Kırmızı", [160, 100, 100], [180, 255, 255]), 
-            ("Turuncu", [10, 100, 100], [25, 255, 255]),
-            ("Sarı", [25, 100, 100], [35, 255, 255]),
-            ("Yeşil", [35, 100, 100], [85, 255, 255]),
-            ("Mavi", [85, 100, 100], [125, 255, 255]),
-            ("Mor", [125, 100, 100], [150, 255, 255]),
-            ("Siyah", [0, 0, 0], [180, 255, 50]),    
-            ("Beyaz", [0, 0, 200], [180, 30, 255]),  
-            ("Gri", [0, 0, 50], [180, 50, 200])      
-        ]
-
-    def get_color_name(self, frame):
-        h, w = frame.shape[:2]
-        cx, cy = w // 2, h // 2
-        
-        # --- A. AI Model Prediction (If Available) ---
-        if self.model:
-            # Crop a larger center square for the AI (224x224 is ideal for YOLO Classification)
-            crop_size = 224
-            half = crop_size // 2
-            x1, y1 = max(0, cx - half), max(0, cy - half)
-            x2, y2 = min(w, cx + half), min(h, cy + half)
-            
-            roi_ai = frame[y1:y2, x1:x2]
-            
-            if roi_ai.size > 0:
-                try:
-                    # Run inference
-                    results = self.model.predict(roi_ai, verbose=False, conf=0.6)
-                    # Check confidence
-                    if results and results[0].probs.top1conf.item() > 0.6:
-                        color_name = results[0].names[results[0].probs.top1]
-                        # Translations or corrections can be added here if needed
-                        return color_name 
-                except:
-                    pass # Fallback to HSV if inference fails
-
-        # --- B. HSV Logic (Fallback) ---
-        # Take a small 20x20 sample from center
-        roi = frame[cy-10:cy+10, cx-10:cx+10]
-        if roi.size == 0: return "Bilinmeyen"
-        
-        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mean_hsv = np.mean(hsv_roi, axis=(0, 1))
-        h_val, s_val, v_val = mean_hsv
-        
-        for name, lower, upper in self.colors:
-            if (lower[0] <= h_val <= upper[0]) and \
-               (lower[1] <= s_val <= upper[1]) and \
-               (lower[2] <= v_val <= upper[2]):
-                return name
-                
-        return "Bilinmeyen"
 
 class SmartGlassesAssistant:
     def __init__(self):
@@ -325,22 +178,17 @@ class SmartGlassesAssistant:
         # SWITCHED TO NANO FOR RASPBERRY PI 5
         self.model = YOLO('yolov8n.pt') 
 
-        # Try to load custom currency model (Classification)
+        print("3️⃣  Loading Currency Model (lira_model_nano)...")
         self.currency_model = None
-        # Use the advanced model with 100% accuracy
-        custom_model_path = "runs/classify/currency_cls_advanced/weights/best.pt"
-        if os.path.exists(custom_model_path):
-            print(f"🌟 Loading Advanced Currency Classifier: {custom_model_path}")
-            print(f"   ✨ Model Accuracy: 100% (50 epochs training)")
-            self.currency_model = YOLO(custom_model_path)
+        currency_path = "lira_model_nano/weights/best.pt"
+        if os.path.exists(currency_path):
+            try:
+                self.currency_model = YOLO(currency_path)
+                print(f"   ✅ Currency Model Loaded: {currency_path}")
+            except Exception as e:
+                print(f"   ❌ Error loading currency model: {e}")
         else:
-            # Fallback to basic model
-            basic_model_path = "runs/classify/currency_cls/weights/best.pt"
-            if os.path.exists(basic_model_path):
-                print(f"⚠️  Using Basic Currency Classifier: {basic_model_path}")
-                self.currency_model = YOLO(basic_model_path)
-            else:
-                print("ℹ️  No Custom Currency Model found. Using SIFT only.") 
+            print(f"   ⚠️ Currency model not found at: {currency_path}")
 
         print("3️⃣  Loading Known Faces (DeepFace Facenet512)...")
         # DeepFace Import inside try/except in case of heavy load
@@ -361,66 +209,73 @@ class SmartGlassesAssistant:
 
         self._load_faces()
         
-        print("4️⃣  Loading Currency Matcher (SIFT)...")
-        self.currency_matcher = CurrencyMatcher()
 
-        print("5️⃣  Loading Color Detector (Hybrid AI/HSV)...")
-        self.color_detector = ColorDetector()
+
+
 
         self.cap = None
         self.last_announced = {}
 
+    def _draw_text_utf8(self, img, text, pos, color=(0, 255, 0), font_size=20):
+        """
+        Draws UTF-8 text (Turkish) using PIL, then converts back to OpenCV.
+        """
+        try:
+            # Convert to PIL
+            img_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(img_pil)
+            
+            # Load font - simpler logic
+            try:
+                # Windows usually has arial.ttf
+                font = ImageFont.truetype("arial.ttf", font_size)
+            except:
+                font = ImageFont.load_default()
+            
+            x, y = pos
+            draw.text((x, y), text, font=font, fill=color[::-1]) # RGB switch for fill
+            
+            # Back to OpenCV
+            return cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
+        except Exception as e:
+            print(f"PIL Error: {e}")
+            return img
+
     def _load_faces(self):
         """
-        Loads Face Embeddings directly from the Web App's SQLite Database.
+        Loads Face Embeddings directly from Firebase Firestore.
         This ensures 100% synchronization with the web interface.
         """
-        print("   📂 Loading faces from Database...")
+        print("   📂 Loading faces from Firebase...")
         
-        # Path to the Web App's database
-        db_path = os.path.join("web_face_recognition", "instance", "face_recognition.db")
-        
-        if not os.path.exists(db_path):
-            print(f"      ⚠️ Database not found at: {db_path}")
-            print("      ⚠️ Please ensure the Web App is set up and faces are added.")
-            return
-            
         try:
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            
-            # Check if table exists
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='face'")
-            if not cursor.fetchone():
-                print("      ⚠️ Table 'face' not found in database.")
-                conn.close()
-                return
-
-            # Query names and encodings
-            cursor.execute("SELECT name, encoding FROM face")
-            rows = cursor.fetchall()
+            # Initialize Firebase if not already done (though get_all_faces handles it)
+            # Fetch all faces from Firestore
+            all_faces = firebase_db.get_all_faces()
             
             self.known_encodings = []
             self.known_names = []
             count = 0
             
-            for name, encoding_blob in rows:
+            for face_data in all_faces:
+                name = face_data.get('name', 'Unknown')
+                encoding_blob = face_data.get('encoding')
+                
                 if encoding_blob:
                     try:
-                        # Load embedding from binary blob
+                        # Load embedding from binary blob (pickle bytes)
                         embedding = pickle.loads(encoding_blob)
                         self.known_encodings.append(embedding)
                         self.known_names.append(name)
-                        print(f"      👤 Loaded (DB): {name}")
+                        print(f"      👤 Loaded (Firebase): {name}")
                         count += 1
                     except Exception as e:
                         print(f"      ❌ Error parsing embedding for {name}: {e}")
             
-            print(f"      ✅ Total Database Faces: {count}")
-            conn.close()
+            print(f"      ✅ Total Firebase Faces: {count}")
             
         except Exception as e:
-            print(f"      ❌ Database connection error: {e}")
+            print(f"      ❌ Firebase connection error: {e}")
 
     def cosine_similarity(self, vec1, vec2):
         """Calculates Cosine Similarity between two vectors"""
@@ -490,77 +345,169 @@ class SmartGlassesAssistant:
             return "Hiçbir şey göremiyorum."
         return " ".join(msg_parts)
     
+
+
+
+
     def identify_currency(self, frame):
         """
-        Analyzes frame for Turkish Banknotes.
-        Priority: Custom YOLO Classifier -> SIFT Feature Matching
+        Analyzes frame for Turkish Banknotes using lira_model_nano.
+        Implements 'Digital Zoom' (Center Crop) to detect distant money.
         """
         self.voice.speak(None, use_cache_key="currency_scan")
         
-        # --- Option A: Custom Deep Learning Classifier (Best) ---
         if self.currency_model:
-            print("💰 Scanning with Custom Classifier...")
-            # Predict
-            results = self.currency_model.predict(frame, verbose=False)
+            print("💰 Scanning for Currency (Zoom & Standard)...")
             
-            if results and len(results) > 0:
-                probs = results[0].probs
-                top1_index = probs.top1
-                conf = probs.top1conf.item()
+            # Helper to process results
+            def parse_result(results):
+                if results and len(results) > 0:
+                    r = results[0]
+                    # CLASSIFICATION Logic
+                    if hasattr(r, 'probs') and r.probs is not None:
+                         top1_idx = r.probs.top1
+                         conf_score = r.probs.top1conf.item()
+                         return r.names[top1_idx], conf_score
+                    # DETECTION Logic
+                    elif hasattr(r, 'boxes') and r.boxes is not None and len(r.boxes) > 0:
+                        b_conf = 0.0
+                        b_name = ""
+                        for box in r.boxes:
+                            c = float(box.conf[0])
+                            if c > b_conf:
+                                b_conf = c
+                                b_name = r.names[int(box.cls[0])]
+                        return b_name, b_conf
+                return None, 0.0
+
+            try:
+                # TTA (Test Time Augmentation) - Voting System
+                # We will predict on multiple variations of the image to ensure consistency.
+                # This balances "Fluency" (Lower thresholds) with "Accuracy" (Consensus).
                 
-                # DEBUG: Print top 3 predictions
-                print(f"   🔍 Top 1: {results[0].names[probs.top1]} ({probs.top1conf.item():.2f})")
-                if hasattr(probs, 'top5'):
-                   # Print next 2 if available
-                   for i in range(1, min(3, len(probs.top5))):
-                       idx = probs.top5[i]
-                       print(f"      Alt {i}: {results[0].names[idx]} ({probs.data[idx]:.2f})")
+                votes = []
+                
+                # Helper to get prediction
+                def get_pred(img, source_name):
+                    res = self.currency_model.predict(img, verbose=False, conf=0.55)
+                    if res and len(res) > 0:
+                        r = res[0]
+                        # Classification
+                        if hasattr(r, 'probs') and r.probs is not None:
+                             return r.names[r.probs.top1], r.probs.top1conf.item()
+                        # Detection
+                        elif hasattr(r, 'boxes') and r.boxes is not None and len(r.boxes) > 0:
+                            b_conf = 0.0
+                            b_name = ""
+                            for box in r.boxes:
+                                c = float(box.conf[0])
+                                if c > b_conf:
+                                    b_conf = c
+                                    b_name = r.names[int(box.cls[0])]
+                            return b_name, b_conf
+                    return None, 0.0
 
-                # Lower threshold slightly and fix logic
-                if conf > 0.50:
-                    cls_name = results[0].names[top1_index] 
-                    msg = f"{cls_name} Türk Lirası"
-                    print(f"💰 AI RESULT: {msg} ({conf:.2f})")
-                    self.voice.speak(msg)
-                    return
+                # 1. Full Frame
+                votes.append(get_pred(frame, "Full"))
+                
+                # 2. Zoomed Frame
+                h, w = frame.shape[:2]
+                cy, cx = h // 2, w // 2
+                zh, zw = int(h * 0.5), int(w * 0.5)
+                zoomed = frame[max(0, cy-zh//2):min(h, cy+zh//2), max(0, cx-zw//2):min(w, cx+zw//2)]
+                votes.append(get_pred(zoomed, "Zoom"))
+                
+                # 3. Flipped Frame (Mirror Check) - Filters directional noise
+                votes.append(get_pred(cv2.flip(frame, 1), "Flip"))
+                
+                # Count Votes
+                counts = {}
+                best_conf_sum = {}
+                
+                print("   📊 TTA Analysis:")
+                for name, conf in votes:
+                    if name:
+                        print(f"      - {name} ({conf:.2f})")
+                        counts[name] = counts.get(name, 0) + 1
+                        best_conf_sum[name] = best_conf_sum.get(name, 0.0) + conf
+                
+                # Winner Logic
+                winner = None
+                max_votes = 0
+                
+                for name, count in counts.items():
+                    if count > max_votes:
+                        max_votes = count
+                        winner = name
+                
+                # Thresholds for decision
+                # If we have 2 or more votes for the same currency, it's very reliable.
+                # Or if we have 1 vote but with VERY high confidence (>0.85).
+                
+                final_decision = None
+                
+                if winner:
+                    avg_conf = best_conf_sum[winner] / max_votes
+                    
+                    if max_votes >= 2:
+                        # 2+ sources agree -> High Confidence Result
+                        final_decision = winner
+                    elif max_votes == 1 and avg_conf > 0.85:
+                        # Only 1 source, but super sure -> Accept
+                        final_decision = winner
+                
+                if final_decision:
+                     msg = f"{final_decision} Türk Lirası"
+                     print(f"💰 CONSENSUS: {msg} (Votes: {max_votes})")
+                     self.voice.speak(msg)
+                     return
+                else:
+                    print("   ⚠️ Ambiguous result (No consensus)")
 
-            # If confident check fails, we could fallback or just say nothing
-            # Let's fallback to SIFT just in case
-        
-        # --- Option B: SIFT Feature Matching (Fallback) ---
-        print("Fallback to SIFT...")
-        
-        # 1. Use full resolution for better distance detail
-        # small_frame = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5) 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        
-        # 2. Check Normal
-        val = self.currency_matcher.match(gray)
-        
-        # 3. Check Mirrored (Flip Horizontal) if no match
-        if not val:
-           mirrored_gray = cv2.flip(gray, 1)
-           val = self.currency_matcher.match(mirrored_gray)
-        
-        if val:
-             msg = f"{val} Türk Lirası"
-             print(f"RESULT: {msg}")
-             self.voice.speak(msg)
-        else:
-             self.voice.speak(None, use_cache_key="no_money")
+            except Exception as e:
+                print(f"Currency Error: {e}")
 
-    def identify_color(self, frame):
+        self.voice.speak(None, use_cache_key="no_money")
+
+    def identify_fruit_veg(self, frame):
         """
-        Uses ColorDetector to identify the color in the center of the frame.
+        Scans ONLY for Fruits and Vegetables using standard YOLO model.
+        Classes: 46-55 (Banana, Apple, Sandwich, Orange, Broccoli, Carrot...)
         """
-        self.voice.speak(None, use_cache_key="color_scan")
-        color_name = self.color_detector.get_color_name(frame)
-        print(f"🎨 Color Detected: {color_name}")
-        
-        if color_name != "Bilinmeyen":
-            self.voice.speak(f"Bu {color_name}")
-        else:
-            self.voice.speak("Rengi anlayamadım")
+        self.voice.speak(None, use_cache_key="fruit_scan")
+        print("🍎 Scanning for Fruits/Veg...")
+
+        try:
+             # Use lower confidence to find fruits
+            results = self.model(frame, verbose=False, conf=0.35)
+            
+            found_fruits = []
+            
+            # IDs for Fruit/Veg in COCO (approx checking names is safer)
+            target_fruits = ["apple", "banana", "orange", "broccoli", "carrot"]
+            
+            if results:
+                for r in results:
+                    for box in r.boxes:
+                        cls_id = int(box.cls[0])
+                        conf = float(box.conf[0])
+                        en_name = self.model.names[cls_id]
+                        
+                        if en_name in target_fruits and conf > 0.4:
+                            tr_name = TRANSLATION_DICT.get(en_name, en_name)
+                            found_fruits.append(f"{tr_name}")
+
+            if found_fruits:
+                 # Remove duplicates and speak
+                 unique = list(set(found_fruits))
+                 msg = f"Bu {', '.join(unique)}"
+                 print(f"🍎 Found: {msg}")
+                 self.voice.speak(msg)
+            else:
+                 self.voice.speak("Meyve göremedim.")
+
+        except Exception as e:
+            print(f"Fruit Error: {e}")
 
     def read_text(self, frame):
         """
@@ -599,33 +546,48 @@ class SmartGlassesAssistant:
             self.voice.speak(None, use_cache_key="error")
 
     def run(self):
-        self.cap = cv2.VideoCapture(0)
-        try:
-            # OPTIMIZATION: Lower resolution for RPi 5 Speed (640x480)
-            self.cap.set(3, 640)
-            self.cap.set(4, 480)
-        except:
-            pass
-        
-        if not self.cap.isOpened():
-            print("❌ Error: Could not open camera.")
-            return
-
-        print("\n🚀 SYSTEM READY!")
+        print("\n🚀 SYSTEM READY! (Resilient Mode)")
         print("👉 Press 'Space' to describe scene.")
         print("👉 Press 'r' to read text.")
-        print("👉 Press 'c' to scan CURRENCY (New!).")
-        print("👉 Press 'x' to detect COLOR (New!).")
+        print("👉 Press 'c' to scan CURRENCY.")
         print("👉 Press 'f' to identify FACES (New!).")
         print("👉 Press 'q' to quit.\n")
 
+        self.cap = None
         frame_count = 0
         current_faces = []
 
         while True:
-            ret, frame = self.cap.read()
-            if not ret:
-                break
+            # --- Camera Reconnection Logic ---
+            if self.cap is None or not self.cap.isOpened():
+                try:
+                    # Try to open camera
+                    self.cap = cv2.VideoCapture(0)
+                    if self.cap.isOpened():
+                        self.cap.set(3, 640)
+                        self.cap.set(4, 480)
+                        print("✅ Camera Connected!")
+                    else:
+                        print("⚠️ Camera not found. Retrying in 1s...")
+                        time.sleep(1)
+                        continue
+                except Exception as e:
+                    print(f"❌ Camera Error: {e}")
+                    time.sleep(1)
+                    continue
+
+            try:
+                ret, frame = self.cap.read()
+                if not ret:
+                    print("⚠️ Frame lost. Reconnecting...")
+                    self.cap.release()
+                    self.cap = None
+                    time.sleep(0.5)
+                    continue
+            except Exception as e:
+                print(f"❌ Read Error: {e}")
+                self.cap = None
+                continue
             
             display_frame = frame.copy()
             h, w = display_frame.shape[:2]
@@ -662,8 +624,8 @@ class SmartGlassesAssistant:
                         # Text Background
                         (w_text, h_text), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
                         cv2.rectangle(display_frame, (x1, y1 - 20), (x1 + w_text, y1), (0, 255, 0), -1)
-                        cv2.putText(display_frame, label, (x1, y1 - 5), 
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+                        # UTF-8 Support for Turkish Labels
+                        display_frame = self._draw_text_utf8(display_frame, label, (x1, y1 - 20), (0, 0, 0), 16)
 
             # --- Face Recognition (DeepFace Facenet512) ---
             # Run every 5 frames to balance speed
@@ -677,6 +639,7 @@ class SmartGlassesAssistant:
                     faces_detected = self.face_cascade.detectMultiScale(gray, 1.3, 5)
                     
                     current_faces_temp = [] # Temp list to avoid flickering empty
+                    found_faces_list = []   # Temp list for drawing coords
                     
                     found_face = False
                     for (x, y, w, h) in faces_detected:
@@ -719,46 +682,55 @@ class SmartGlassesAssistant:
                                 # Let's try 0.4
                                 if best_match_score > 0.4:
                                     # print(f"Face Match: {best_match_name} ({best_match_score:.2f})")
+                                    # Store result for persistent drawing
                                     current_faces_temp.append(best_match_name)
+                                    # Store (x, y, w, h, name, score)
+                                    found_faces_list.append((x, y, w, h, best_match_name, best_match_score))
                                     
-                                    # Update UI
-                                    cv2.rectangle(display_frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-                                    cv2.putText(display_frame, f"{best_match_name} ({best_match_score:.2f})", (x, y-10), 
-                                               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-                                    
-                                    # Auto-Announce REMOVED (User Request)
-                                    # Only speaks on 'F' or 'Space' key press now.
-
                         except Exception as e:
-                            # print(f"DEBUG: DeepFace Error: {e}")
                             pass
                     
                     if found_face:
                          current_faces = current_faces_temp
+                         self.last_faces = found_faces_list # Update persistent list
+
+            # --- Draw Persisted Faces (Every Frame) ---
+            if hasattr(self, 'last_faces'):
+                for (x, y, w, h, name, score) in self.last_faces:
+                     # Draw bounding box
+                     cv2.rectangle(display_frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
+                     # Draw Name Label
+                     label = f"{name} ({score:.2f})"
+                     display_frame = self._draw_text_utf8(display_frame, label, (x, y-25), (0, 255, 0), 18)
+
+
 
             # --- Draw Reading/Currency/Color Zone ---
             # Center of the screen
             start_x, start_y = int(w * 0.2), int(h * 0.3)
             end_x, end_y = int(w * 0.8), int(h * 0.7)
-            cv2.rectangle(display_frame, (start_x, start_y), (end_x, end_y), (255, 0, 0), 2)
+            # Blue Box Removed
             
-            # --- Draw Color Center Point ---
-            cx, cy = w // 2, h // 2
-            cv2.circle(display_frame, (cx, cy), 5, (0, 0, 255), -1) # Red dot for color target
+
             
-            # Overlay instructions
-            overlay_text = "R:Read C:Cash X:Color F:Face Space:Scan"
-            cv2.putText(display_frame, overlay_text, (20, h - 30), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            # --- Footer for Instructions (Fixed Bottom Bar) ---
+            # Create a black strip at the bottom
+            # --- Footer for Instructions (Fixed Bottom Bar) ---
+            # Create a black strip at the bottom
+            footer_height = 40
+            # Ensure width matches the CURRENT display_frame width exactly
+            current_h, current_w = display_frame.shape[:2]
+            footer = np.zeros((footer_height, current_w, 3), dtype=np.uint8)
+            
+            overlay_text = "R:Oku C:Para F:Yüz M:Meyve Space:Tara"
+            # Smaller font (14) and white text
+            footer = self._draw_text_utf8(footer, overlay_text, (10, 10), (255, 255, 255), 14)
+            
+            # Combine Frame + Footer
+            # No need for resize check if we use current_w
+            final_display = np.vstack((display_frame, footer))
 
-            # --- Display Faces (List on left) ---
-            y_offset = 50
-            for person in current_faces:
-                cv2.putText(display_frame, f"Face: {person}", (20, y_offset), 
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-                y_offset += 35
-
-            cv2.imshow("Smart Glasses Pro", display_frame)
+            cv2.imshow("Smart Glasses Pro", final_display)
 
             key = cv2.waitKey(1) & 0xFF
             
@@ -774,8 +746,11 @@ class SmartGlassesAssistant:
                 self.read_text(frame)
             elif key in [ord('c'), ord('C')]: # Currency
                 self.identify_currency(frame)
-            elif key in [ord('x'), ord('X')]: # Color
-                self.identify_color(frame)
+            elif key in [ord('m'), ord('M')]: # Fruit/Veg
+                self.identify_fruit_veg(frame)
+
+
+
             elif key in [ord('f'), ord('F')]: # Face Identity (Manual)
                 print("👤 Manual Face Check...")
                 if current_faces:

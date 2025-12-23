@@ -1,5 +1,5 @@
 opencv-python
-face_recognition
+
 ultralytics
 gTTS
 easyocr

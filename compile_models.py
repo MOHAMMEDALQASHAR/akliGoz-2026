@@ -57,13 +57,9 @@ if __name__ == "__main__":
     # 1. Compile YOLO
     compile_onnx_to_hef("yolov8n.onnx", "yolov8n.hef")
     
-    # 2. Compile Currency (if exists)
-    if os.path.exists("currency_model.onnx"):
-        compile_onnx_to_hef("currency_model.onnx", "currency_model.hef")
+
     
-    # 3. Compile Color (if exists)
-    if os.path.exists("color_model.onnx"):
-        compile_onnx_to_hef("color_model.onnx", "color_model.hef")
+
     
     print("\n------------------------------")
     print("Done. If successful, use the .hef files with main_glasses_hailo.py")

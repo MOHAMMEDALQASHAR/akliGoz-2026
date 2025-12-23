@@ -11,6 +11,9 @@ import pygame
 import sqlite3
 from ultralytics import YOLO
 from gtts import gTTS
+from PIL import Image, ImageDraw, ImageFont
+from langdetect import detect, DetectorFactory
+DetectorFactory.seed = 0
 
 # --------------------------------------------------------------------------------
 # ⚠️ THIS FILE IS SPECIALLY PREPARED FOR RASPBERRY PI 5 + AI KIT (HAILO-8L)
@@ -32,8 +35,8 @@ TRANSLATION_DICT = {
 # Static Audio Cache
 AUDIO_CACHE = {
     "scanning": "cache_scanning.mp3",
-    "currency_scan": "cache_currency_scan.mp3",
-    "color_scan": "cache_color_scan.mp3",
+
+
     "no_text": "cache_no_text.mp3",
     "no_money": "cache_no_money.mp3",
     "error": "cache_error.mp3",
@@ -60,8 +63,8 @@ class VoiceManager:
             os.makedirs("audio_cache")
         messages = {
             "scanning": "Okuyorum...",
-            "currency_scan": "Parayı kontrol ediyorum...",
-            "color_scan": "Rengi kontrol ediyorum...",
+
+
             "no_text": "Yazı göremedim.",
             "no_money": "Para tanıyamadım.",
             "error": "Bir hata oluştu.",
@@ -130,102 +133,9 @@ class VoiceManager:
                     self.is_speaking = False
             self.queue.task_done()
 
-class CurrencyMatcher:
-    def __init__(self):
-        self.sift = cv2.SIFT_create()
-        self.templates = []
-        self._load_templates()
-        FLANN_INDEX_KDTREE = 1
-        index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
-        search_params = dict(checks=50)
-        self.matcher = cv2.FlannBasedMatcher(index_params, search_params)
 
-    def _load_templates(self):
-        template_dir = "currency_templates"
-        if os.path.exists(template_dir):
-            for f in os.listdir(template_dir):
-                if f.endswith(".jpg"):
-                    try:
-                        path = os.path.join(template_dir, f)
-                        img = cv2.imread(path, 0)
-                        if img is not None:
-                            kp, des = self.sift.detectAndCompute(img, None)
-                            if des is not None:
-                                self.templates.append((os.path.splitext(f)[0], kp, des))
-                    except: pass
 
-    def match(self, target_gray_img):
-        kp_target, des_target = self.sift.detectAndCompute(target_gray_img, None)
-        if des_target is None or len(des_target) < 10: return None
-        best_match_val = None
-        max_good_matches = 0
-        for val, kp_temp, des_temp in self.templates:
-            try:
-                matches = self.matcher.knnMatch(des_temp, des_target, k=2)
-                good = [m for m, n in matches if m.distance < 0.7 * n.distance]
-                if len(good) > 10:
-                    src_pts = np.float32([kp_temp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                    dst_pts = np.float32([kp_target[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-                    M, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
-                    if M is not None:
-                        inliers = sum(mask.ravel().tolist())
-                        if inliers > 12 and inliers > max_good_matches:
-                            max_good_matches = inliers
-                            best_match_val = val
-            except: continue
-        return best_match_val
 
-class ColorDetector:
-    def __init__(self):
-        # PC MODE: Load .pt directly
-        self.model = None
-        self.model_path = "color_model.pt" 
-        
-        if os.path.exists(self.model_path):
-            print(f"🎨 Custom PyTorch Color Model Found!")
-            try:
-                self.model = YOLO(self.model_path)
-            except: pass
-        
-        self.colors = [
-            ("Kırmızı", [0, 100, 100], [10, 255, 255]),
-            ("Kırmızı", [160, 100, 100], [180, 255, 255]), 
-            ("Turuncu", [10, 100, 100], [25, 255, 255]),
-            ("Sarı", [25, 100, 100], [35, 255, 255]),
-            ("Yeşil", [35, 100, 100], [85, 255, 255]),
-            ("Mavi", [85, 100, 100], [125, 255, 255]),
-            ("Mor", [125, 100, 100], [150, 255, 255]),
-            ("Siyah", [0, 0, 0], [180, 255, 50]),    
-            ("Beyaz", [0, 0, 200], [180, 30, 255]),  
-            ("Gri", [0, 0, 50], [180, 50, 200])      
-        ]
-
-    def get_color_name(self, frame):
-        h, w = frame.shape[:2]
-        cx, cy = w // 2, h // 2
-        # AI Logic
-        if self.model:
-            crop_size = 224
-            half = crop_size // 2
-            x1, y1 = max(0, cx - half), max(0, cy - half)
-            x2, y2 = min(w, cx + half), min(h, cy + half)
-            roi_ai = frame[y1:y2, x1:x2]
-            if roi_ai.size > 0:
-                try:
-                    results = self.model.predict(roi_ai, verbose=False, conf=0.6)
-                    if results and results[0].probs.top1conf.item() > 0.6:
-                        return results[0].names[results[0].probs.top1]
-                except: pass
-        # HSV Fallback
-        roi = frame[cy-10:cy+10, cx-10:cx+10]
-        if roi.size == 0: return "Bilinmeyen"
-        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mean_hsv = np.mean(hsv_roi, axis=(0, 1))
-        h, s, v = mean_hsv
-        for name, lower, upper in self.colors:
-            if (lower[0] <= h <= upper[0]) and (lower[1] <= s <= upper[1]) and (lower[2] <= v <= upper[2]):
-                return name
-        return "Bilinmeyen"
 
 class SmartGlassesAssistant:
     def __init__(self):
@@ -240,15 +150,7 @@ class SmartGlassesAssistant:
         self.model = YOLO('yolov8n.pt') 
         print("   ✅ Loaded yolov8n.pt")
 
-        print("3️⃣  Loading Currency (Standard PyTorch)...")
-        self.currency_model = None
-        if os.path.exists("currency_model.pt"):
-            try:
-                self.currency_model = YOLO("currency_model.pt")
-                print("   ✅ Loaded currency_model.pt")
-            except: pass
-        else:
-             print("   INFO: currency_model.pt not found. (Using SIFT)")
+
 
         # DeepFace (CPU)
         try: from deepface import DeepFace
@@ -259,9 +161,29 @@ class SmartGlassesAssistant:
         except: self.face_cascade = None
         self._load_faces()
         
-        self.currency_matcher = CurrencyMatcher()
-        self.color_detector = ColorDetector()
+
+
         self.cap = None
+
+    def _draw_text_utf8(self, img, text, pos, color=(0, 255, 0), font_size=20):
+        # Convert to PIL (RGB)
+        img_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(img_pil)
+        try:
+            # Arial is standard on Windows, supports Turkish
+            font = ImageFont.truetype("arial.ttf", font_size)
+        except:
+            font = ImageFont.load_default()
+        
+        # Color: OpenCV BGR -> PIL RGB
+        if len(color) == 3:
+            rgb_color = (color[2], color[1], color[0])
+        else:
+            rgb_color = (0, 255, 0)
+
+        draw.text(pos, text, font=font, fill=rgb_color)
+        # Convert back to OpenCV (BGR)
+        return cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
 
     def _load_faces(self):
         # ... Same DB logic ...
@@ -291,7 +213,20 @@ class SmartGlassesAssistant:
         except: return 0.0
 
     def preprocess_for_ocr(self, frame):
-        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # 1. Grayscale
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        
+        # 2. Rescale (Zoom x2)
+        scale = 2
+        width = int(gray.shape[1] * scale)
+        height = int(gray.shape[0] * scale)
+        resized = cv2.resize(gray, (width, height), interpolation=cv2.INTER_CUBIC)
+        
+        # 3. Simple Denoise
+        denoised = cv2.fastNlMeansDenoising(resized, None, 10, 7, 21)
+        
+        # Return grayscale denoised (Let EasyOCR handle thresholding)
+        return denoised
 
     def describe_scene(self, frame, results, face_names):
         detected_objects = []
@@ -312,49 +247,68 @@ class SmartGlassesAssistant:
             msg_parts.append(f"Burada {', '.join(obj_desc)} var.")
         return " ".join(msg_parts) if msg_parts else "Hiçbir şey göremiyorum."
 
-    def identify_currency(self, frame):
-        self.voice.speak(None, use_cache_key="currency_scan")
-        if self.currency_model:
-            results = self.currency_model.predict(frame, verbose=False)
-            if results and results[0].probs.top1conf.item() > 0.50:
-                cls_name = results[0].names[results[0].probs.top1]
-                self.voice.speak(f"{cls_name} Türk Lirası")
-                return
-        # Fallback
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        val = self.currency_matcher.match(gray)
-        if not val: val = self.currency_matcher.match(cv2.flip(gray, 1))
-        if val: self.voice.speak(f"{val} Türk Lirası")
-        else: self.voice.speak(None, use_cache_key="no_money")
 
-    def identify_color(self, frame):
-        self.voice.speak(None, use_cache_key="color_scan")
-        name = self.color_detector.get_color_name(frame)
-        if name != "Bilinmeyen": self.voice.speak(f"Bu {name}")
-        else: self.voice.speak("Rengi anlayamadım")
+
+
 
     def read_text(self, frame):
         self.voice.speak(None, use_cache_key="scanning")
         try:
             h, w = frame.shape[:2]
-            roi = frame[int(h*0.3):int(h*0.7), int(w*0.2):int(w*0.8)]
-            results = self.reader.readtext(self.preprocess_for_ocr(roi), detail=0, paragraph=True, x_ths=2.0, mag_ratio=1.5)
+            roi = frame[int(h*0.2):int(h*0.8), int(w*0.1):int(w*0.9)]
+            
+            # Use simplified preprocessing (Grayscale + Zoom only)
+            processed_roi = self.preprocess_for_ocr(roi)
+            
+            # EasyOCR with Paragraph Mode
+            # x_ths=1.0 is standard, >1.0 merges more aggressively.
+            results = self.reader.readtext(processed_roi, detail=0, paragraph=True, 
+                                         mag_ratio=2, 
+                                         text_threshold=0.5, 
+                                         low_text=0.3, 
+                                         x_ths=2.0, y_ths=0.5)
+            
             if results:
-                txt = " ".join(results).title()
-                if re.search(r'[a-zA-ZğüşıöçĞÜŞİÖÇ]', txt): self.voice.speak(txt, lang='tr')
-                else: self.voice.speak(None, use_cache_key="too_short")
+                # Results is already a list of merged lines/paragraphs thanks to paragraph=True
+                txt = " ".join(results).strip()
+                
+                # Cleanup: Remove excessive single-char garbage if any
+                # But keep short words like "ve", "is", "at"
+                if len(txt) < 3:
+                     self.voice.speak(None, use_cache_key="too_short")
+                     return
+
+                print(f"📖 OCR Read: {txt}")
+                
+                # Dynamic Language Detection
+                try:
+                    # langdetect supports many languages. We only care about EN vs TR.
+                    detected_lang = detect(txt)
+                except:
+                    detected_lang = 'tr' 
+                
+                # STRICT RULE: Unless it is clearly English, speak Turkish.
+                # This fixes "bad pronunciation" when it accidentally thinks Turkish is something else.
+                speech_lang = 'en' if detected_lang == 'en' else 'tr'
+                
+                print(f"🌍 Detected: {detected_lang} -> Speaking: {speech_lang}")
+                
+                self.voice.speak(txt, lang=speech_lang)
+                
             else: self.voice.speak(None, use_cache_key="no_text")
-        except: self.voice.speak(None, use_cache_key="error")
+        except Exception as e: 
+            print(f"OCR Error: {e}")
+            self.voice.speak(None, use_cache_key="error")
 
     def run(self):
         # HAILO OPTIMIZATION: 640x640 is usually preferred for YOLOv8
-        # Changing to 1 to try and capture Laptop Camera instead of iVCam
-        # Changing back to 0 as requested for Laptop Camera
+        # Using 0 for the default Laptop Camera
+        print("📷 Attempting to open Laptop Camera (Index 0)...")
         self.cap = cv2.VideoCapture(0)
         self.cap.set(3, 640); self.cap.set(4, 480)
         
         print("\n🚀 RASPBERRY PI 5 AI SYSTEM READY!")
-        print("CONFIRM: Using specific keys... F:Face, X:Color, C:Cash")
+        print("CONFIRM: Using specific keys... F:Face")
 
         frame_count = 0
         current_faces = []
@@ -382,7 +336,9 @@ class SmartGlassesAssistant:
                         # Assuming English model names
                         en = self.model.names[cls]
                         tr = TRANSLATION_DICT.get(en, en)
-                        cv2.putText(display, f"{tr}", (x1, y1-5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        # Use PIL for Turkish characters
+                        # cv2.putText(display, f"{tr}", (x1, y1-5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        display = self._draw_text_utf8(display, f"{tr}", (x1, y1 - 25), (0, 255, 0), 20)
 
             # Face (DeepFace CPU)
             if frame_count % 5 == 0: 
@@ -402,7 +358,8 @@ class SmartGlassesAssistant:
                                 if s > match_score: match_score, match_name = s, self.known_names[idx]
                             if match_score > 0.4:
                                 temp_faces.append(match_name)
-                                cv2.putText(display, f"{match_name}", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,0), 2)
+                                # cv2.putText(display, f"{match_name}", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,0), 2)
+                                display = self._draw_text_utf8(display, f"{match_name}", (x, y - 30), (0, 255, 0), 22)
                         except: pass
                     current_faces = temp_faces
 
@@ -416,8 +373,8 @@ class SmartGlassesAssistant:
                     self.voice.stop()
                 else:
                     self.read_text(frame)
-            elif key in [ord('c'), ord('C')]: self.identify_currency(frame)
-            elif key in [ord('x'), ord('X')]: self.identify_color(frame)
+
+
             elif key in [ord('f'), ord('F')]: 
                 if current_faces: self.voice.speak(f"Bu {', '.join(current_faces)}")
                 else: self.voice.speak("Tanıdık kimse yok.")

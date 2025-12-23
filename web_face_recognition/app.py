@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, Response
-from flask_sqlalchemy import SQLAlchemy
+# REMOVED: from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from authlib.integrations.flask_client import OAuth
 import cv2
@@ -10,37 +10,33 @@ import os
 from datetime import datetime
 import json
 import pickle
-from deepface import DeepFace  # Facenet512 للتعرف على الوجوه
-
-app = Flask(__name__)
-app.secret_key = 'your-secret-key-change-this-in-production'
+from deepface import DeepFace
+import sys
+# Add parent directory to path to allow importing firebase_db (since it's in root)
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+import firebase_db # Custom Firebase Module
 
 app = Flask(__name__)
 app.secret_key = 'your-secret-key-change-this-in-production'
 
 # --- CONFIGURATION (ABSOLUTE PATHS) ---
-# Get the directory where app.py is located: .../web_face_recognition
 current_dir = os.path.abspath(os.path.dirname(__file__))
 
-# 1. Database in web_face_recognition/instance/face_recognition.db (Standard Flask)
-instance_path = os.path.join(current_dir, 'instance')
-os.makedirs(instance_path, exist_ok=True)
-
-app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///' + os.path.join(instance_path, 'face_recognition.db')
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-
-# 2. Faces DB - مجلد مشترك مع النظارة الذكية
+# 2. Faces DB - Still needed for FILE storage
 basedir = os.path.dirname(current_dir)
 app.config['UPLOAD_FOLDER'] = os.path.join(basedir, 'faces_db')
-
-# Ensure directories exist
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-# Ensure directories exist
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+# Initialize Firebase
+if not firebase_db.init_firebase():
+    print("WARNING: Firebase not connected! Check firebase_config.json")
 
+# --- ADMIN CONFIGURATION ---
+ADMIN_EMAILS = [
+    'mmpj076@gmail.com',
+    'moom@gamil.com'
+]
 
-db = SQLAlchemy(app)
 oauth = OAuth(app)
 
 # Google OAuth Configuration
@@ -55,26 +51,25 @@ google = oauth.register(
 # Load OpenCV face detector
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
-# Database Models
-class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    email = db.Column(db.String(120), unique=True, nullable=False)
-    password = db.Column(db.String(200))
-    name = db.Column(db.String(100))
-    google_id = db.Column(db.String(100), unique=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+# Helper Wrappers (formerly db.Model)
+class User:
+    def __init__(self, data):
+        self.id = data.get('id')
+        self.email = data.get('email')
+        self.password = data.get('password')
+        self.name = data.get('name')
+        self.google_id = data.get('google_id')
 
-class Face(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
-    name = db.Column(db.String(100), nullable=False)
-    image_path = db.Column(db.String(200), nullable=False)
-    encoding = db.Column(db.LargeBinary, nullable=False)  # Store as binary
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+class Face:
+    def __init__(self, data):
+        self.id = data.get('id')
+        self.user_id = data.get('user_id')
+        self.name = data.get('name')
+        self.image_path = data.get('image_path')
+        self.encoding = data.get('encoding')
+        self.created_at = data.get('created_at', datetime.now()) # Fallback
 
-# Create tables
-with app.app_context():
-    db.create_all()
+# No db.create_all() needed for Firestore
 
 # Helper Functions
 def login_required(f):
@@ -85,6 +80,11 @@ def login_required(f):
             return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated_function
+
+def is_admin_user():
+    """Check if current user is admin"""
+    email = session.get('user_email')
+    return email in ADMIN_EMAILS
 
 def extract_face_features_deepface(image):
     """استخراج ميزات الوجه باستخدام DeepFace Facenet512 (512-dimensional embedding)"""
@@ -153,11 +153,13 @@ def login():
         email = request.form.get('email')
         password = request.form.get('password')
         
-        user = User.query.filter_by(email=email).first()
+        user_data = firebase_db.get_user_by_email(email)
+        user = User(user_data) if user_data else None
         
         if user and user.password and check_password_hash(user.password, password):
             session['user_id'] = user.id
             session['user_name'] = user.name
+            session['user_email'] = user.email # Storing email for admin check
             return redirect(url_for('dashboard'))
         else:
             return render_template('login.html', error='Hatalı giriş bilgileri')
@@ -171,16 +173,16 @@ def register():
         email = request.form.get('email')
         password = request.form.get('password')
         
-        if User.query.filter_by(email=email).first():
+        if firebase_db.get_user_by_email(email):
             return render_template('register.html', error='Bu e-posta adresi zaten kayıtlı')
         
         hashed_password = generate_password_hash(password)
-        new_user = User(name=name, email=email, password=hashed_password)
-        db.session.add(new_user)
-        db.session.commit()
+        new_user_data = firebase_db.create_user(name, email, password_hash=hashed_password)
+        new_user = User(new_user_data)
         
         session['user_id'] = new_user.id
         session['user_name'] = new_user.name
+        session['user_email'] = new_user.email
         return redirect(url_for('dashboard'))
     
     return render_template('register.html')
@@ -197,19 +199,25 @@ def google_callback():
         user_info = token.get('userinfo')
         
         if user_info:
-            user = User.query.filter_by(google_id=user_info['sub']).first()
+            user_data = firebase_db.get_user_by_google_id(user_info['sub'])
             
-            if not user:
-                user = User(
-                    email=user_info['email'],
-                    name=user_info.get('name', user_info['email']),
-                    google_id=user_info['sub']
-                )
-                db.session.add(user)
-                db.session.commit()
+            if not user_data:
+                # Create user if not exists
+                if not firebase_db.get_user_by_email(user_info['email']):
+                     user_data = firebase_db.create_user(
+                        name=user_info.get('name', user_info['email']),
+                        email=user_info['email'],
+                        google_id=user_info['sub']
+                    )
+                else:
+                    # Email exists but not linked to Google? 
+                    # For simplicity, just fetch by email
+                    user_data = firebase_db.get_user_by_email(user_info['email'])
             
+            user = User(user_data)
             session['user_id'] = user.id
             session['user_name'] = user.name
+            session['user_email'] = user.email
             return redirect(url_for('dashboard'))
     except Exception as e:
         print(f"Google login error: {e}")
@@ -225,12 +233,19 @@ def logout():
 @login_required
 def dashboard():
     user_id = session['user_id']
-    faces = Face.query.filter_by(user_id=user_id).all()
-    return render_template('dashboard.html', faces=faces, user_name=session.get('user_name'))
+    # Fetch faces from Firestore and wrap in Face objects
+    faces = [Face(f) for f in firebase_db.get_faces_by_user(user_id)]
+    
+    is_admin = is_admin_user()
+    
+    return render_template('dashboard.html', faces=faces, user_name=session.get('user_name'), is_admin=is_admin)
 
 @app.route('/add_face', methods=['POST'])
 @login_required
 def add_face():
+    if not is_admin_user():
+        return jsonify({'success': False, 'error': 'Yetkisiz işlem: Sadece Admin fotoğraf ekleyebilir'})
+
     try:
         print("DEBUG: add_face called")
         name = request.form.get('name')
@@ -280,16 +295,22 @@ def add_face():
         with open(embedding_file, 'wb') as f:
             pickle.dump(features, f)
         
-        # Save to database
+        # Save to database (Firestore)
         encoding_bytes = pickle.dumps(features)
-        new_face = Face(
+        
+        new_face_data = firebase_db.add_face(
             user_id=user_id,
             name=name,
             image_path=filepath,
-            encoding=encoding_bytes
+            encoding_bytes=encoding_bytes
         )
-        db.session.add(new_face)
-        db.session.commit()
+        new_face = Face(new_face_data) if new_face_data else None
+        
+        if not new_face:
+             raise Exception("Failed to save to Firestore")
+             
+        # db.session.add(new_face) -> Logically handled by add_face
+        # db.session.commit()
         print("DEBUG: Database commit successful")
         
         # Prepare response data
@@ -335,7 +356,7 @@ def recognize_face():
             return jsonify({'success': True, 'name': None, 'message': 'Yüz bulunamadı'})
         
         # Get all faces for this user
-        saved_faces = Face.query.filter_by(user_id=user_id).all()
+        saved_faces = [Face(f) for f in firebase_db.get_faces_by_user(user_id)]
         
         if not saved_faces:
             return jsonify({'success': True, 'name': None, 'message': 'Kayıtlı yüz yok'})
@@ -408,12 +429,19 @@ def view_face(filename):
 @app.route('/delete_face/<int:face_id>', methods=['POST'])
 @login_required
 def delete_face(face_id):
+    if not is_admin_user():
+        return jsonify({'success': False, 'error': 'Yetkisiz işlem: Sadece Admin silebilir'})
+
     try:
         user_id = session['user_id']
-        face = Face.query.filter_by(id=face_id, user_id=user_id).first()
+        # Secure fetch: verify ownership
+        user_faces = firebase_db.get_faces_by_user(user_id)
+        face_data = next((f for f in user_faces if f['id'] == str(face_id) or f['id'] == face_id), None)
         
-        if not face:
+        if not face_data:
             return jsonify({'success': False, 'error': 'Yüz bulunamadı'})
+            
+        face = Face(face_data)
         
         # Delete image file from faces_db
         if face.image_path and os.path.exists(face.image_path):
@@ -436,8 +464,7 @@ def delete_face(face_id):
                     print(f"Error deleting embedding: {e}")
         
         # Delete from database
-        db.session.delete(face)
-        db.session.commit()
+        firebase_db.delete_face(face_id)
         
         return jsonify({'success': True, 'message': 'Başarıyla silindi'})
     
@@ -449,12 +476,19 @@ def delete_face(face_id):
 @app.route('/edit_face/<int:face_id>', methods=['POST'])
 @login_required
 def edit_face(face_id):
+    if not is_admin_user():
+        return jsonify({'success': False, 'error': 'Yetkisiz işlem: Sadece Admin düzenleyebilir'})
+
     try:
         user_id = session['user_id']
-        face = Face.query.filter_by(id=face_id, user_id=user_id).first()
+        # Secure fetch
+        user_faces = firebase_db.get_faces_by_user(user_id)
+        face_data = next((f for f in user_faces if f['id'] == str(face_id) or f['id'] == face_id), None)
         
-        if not face:
+        if not face_data:
             return jsonify({'success': False, 'error': 'Yüz bulunamadı'})
+            
+        face = Face(face_data)
             
         new_name = request.form.get('name')
         if not new_name:
@@ -483,16 +517,15 @@ def edit_face(face_id):
                 
                 # Rename embedding file
                 if os.path.exists(old_embedding_path):
-                    os.rename(old_embedding_path, new_embedding_path)
-                    print(f"Renamed embedding: {old_embedding_path} -> {new_embedding_path}")
-                    
+                     os.rename(old_embedding_path, new_embedding_path)
+                     print(f"Renamed embedding: {old_embedding_path} -> {new_embedding_path}")
+                     
             except Exception as e:
                 print(f"Error renaming files: {e}")
                 return jsonify({'success': False, 'error': f'Dosya yeniden adlandırılamadı: {str(e)}'})
         
         # Update name in database
-        face.name = new_name
-        db.session.commit()
+        firebase_db.update_face_name(face_id, new_name)
         
         return jsonify({'success': True, 'message': 'İsim güncellendi'})
     

@@ -11,9 +11,21 @@ Turkish Lira/
 my_currency_data/
 runs/
 audio_cache/
-known_faces/
+# known_faces/ # (Old folder, keep ignored)
+
+# Local DBs and Configs
+firebase_config.json
+faces_db/
+web_face_recognition/instance/
+instance/
+*.db
 
 # Media and Models
 *.mp3
-*.pt
 *.wav
+# *.pt # Commented out to ensure best.pt is uploaded if needed, or manage selectively
+# But standard practice:
+*.bak
+
+# Explicitly allow the best model if it was ignored
+!lira_model_nano/weights/best.pt
